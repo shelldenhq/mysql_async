@@ -69,6 +69,18 @@ optional = true
 version = "1"
 optional = true
 
+# Handshake signatures checked with the certificate's own key under
+# accept-invalid-certs (webpki cannot read X.509 v1 certificates).
+[dependencies.rustls-webpki]
+version = "0.103"
+default-features = false
+features = ["std"]
+optional = true
+
+[dependencies.x509-parser]
+version = "0.18"
+optional = true
+
 [dev-dependencies]
 waker-fn = "1"
 tempfile = "3.1.0"
@@ -98,7 +110,13 @@ minimal-rust = ["flate2/rust_backend"]
 native-tls-tls = ["native-tls", "tokio-native-tls", "pem"]
 
 # rustls based TLS support
-rustls-tls = ["rustls", "tokio-rustls", "webpki-roots"]
+rustls-tls = [
+    "rustls",
+    "tokio-rustls",
+    "webpki-roots",
+    "dep:rustls-webpki",
+    "dep:x509-parser",
+]
 
 aws-lc-rs = ["rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs"]
 ring = ["rustls/ring", "tokio-rustls/ring"]

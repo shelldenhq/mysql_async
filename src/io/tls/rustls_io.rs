@@ -120,6 +120,59 @@ impl DangerousVerifier {
     }
 }
 
+impl DangerousVerifier {
+    /// Shellden patch: webpki refuses to read an X.509 v1 certificate
+    /// (HeatWave's system certificate), so the handshake signature is
+    /// checked with the certificate's own public key instead. Only under
+    /// accept-invalid-certs: the certificate is not trusted, but the
+    /// server still proves it holds that key.
+    fn by_cert_key(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+        refused: rustls::Error,
+    ) -> std::prelude::v1::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+    {
+        if cert_key_signature(message, cert, dss.scheme, dss.signature()) {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        } else {
+            Err(refused)
+        }
+    }
+}
+
+/// Shellden patch: whether `signature` (scheme `scheme`) over `message`
+/// verifies with the public key of `cert`, read with x509-parser (which,
+/// unlike webpki, reads X.509 v1), using the process's crypto provider.
+pub fn cert_key_signature(
+    message: &[u8],
+    cert: &[u8],
+    scheme: rustls::SignatureScheme,
+    signature: &[u8],
+) -> bool {
+    use x509_parser::prelude::FromDer;
+    let Ok((_, parsed)) = x509_parser::certificate::X509Certificate::from_der(cert) else {
+        return false;
+    };
+    let spki = rustls::pki_types::SubjectPublicKeyInfoDer::from(
+        parsed.tbs_certificate.subject_pki.raw,
+    );
+    let Ok(key) = webpki::RawPublicKeyEntity::try_from(&spki) else {
+        return false;
+    };
+    let Some(provider) = rustls::crypto::CryptoProvider::get_default() else {
+        return false;
+    };
+    provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .filter(|(s, _)| *s == scheme)
+        .flat_map(|(_, algs)| algs.iter())
+        .any(|alg| key.verify_signature(*alg, message, signature).is_ok())
+}
+
 impl ServerCertVerifier for DangerousVerifier {
     // fn verify_server_cert(
     //     &self,
@@ -187,7 +240,10 @@ impl ServerCertVerifier for DangerousVerifier {
         dss: &rustls::DigitallySignedStruct,
     ) -> std::prelude::v1::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
     {
-        self.verifier.verify_tls12_signature(message, cert, dss)
+        match self.verifier.verify_tls12_signature(message, cert, dss) {
+            Err(e) if self.accept_invalid_certs => self.by_cert_key(message, cert, dss, e),
+            done => done,
+        }
     }
 
     fn verify_tls13_signature(
@@ -197,7 +253,10 @@ impl ServerCertVerifier for DangerousVerifier {
         dss: &rustls::DigitallySignedStruct,
     ) -> std::prelude::v1::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
     {
-        self.verifier.verify_tls13_signature(message, cert, dss)
+        match self.verifier.verify_tls13_signature(message, cert, dss) {
+            Err(e) if self.accept_invalid_certs => self.by_cert_key(message, cert, dss, e),
+            done => done,
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {

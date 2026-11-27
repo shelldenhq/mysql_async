@@ -45,7 +45,7 @@ use crate::{
 #[cfg(unix)]
 use crate::io::socket::Socket;
 
-mod tls;
+pub(crate) mod tls;
 
 pub(crate) use self::tls::TlsConnector;
 

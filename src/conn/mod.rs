@@ -145,6 +145,9 @@ impl fmt::Debug for ConnInner {
     }
 }
 
+/// Shellden patch: the client plugin HeatWave's `authentication_oci` switches to.
+const OCI_PLUGIN: &[u8] = b"authentication_oci_client";
+
 impl ConnInner {
     /// Constructs an empty connection.
     fn empty(opts: Opts) -> ConnInner {
@@ -670,6 +673,17 @@ impl Conn {
                 x @ AuthPlugin::Ed25519 => x.gen_data(self.inner.opts.pass(), &self.inner.nonce),
                 // For parsec at this point we need to send an empty packet first
                 _x @ AuthPlugin::MariadbParsec { .. } => None,
+                // Shellden patch: OCI IAM answers the nonce with its own response.
+                AuthPlugin::Other(name) if name.as_ref() == OCI_PLUGIN => {
+                    let answer = self.inner.opts.oci_auth().map(|a| (a.0)(&self.inner.nonce));
+                    let answer = answer.ok_or_else(|| DriverError::UnknownAuthPlugin {
+                        name: String::from_utf8_lossy(OCI_PLUGIN).to_string(),
+                    })?;
+                    let mut buf = crate::buffer_pool().get();
+                    buf.as_mut().extend_from_slice(&answer);
+                    self.write_packet(buf).await?;
+                    return self.continue_auth().await;
+                }
                 x @ AuthPlugin::Other(_) => x.gen_data(self.inner.opts.pass(), &self.inner.nonce),
             };
 
@@ -715,6 +729,10 @@ impl Conn {
                 AuthPlugin::MariadbParsec { .. } => {
                     self.continue_parsec_auth().await?;
                     Ok(())
+                }
+                // Shellden patch: the server's OK or error ends the OCI exchange.
+                AuthPlugin::Other(ref name) if name.as_ref() == OCI_PLUGIN => {
+                    self.continue_mysql_native_password_auth().await
                 }
                 AuthPlugin::Other(ref name) => Err(DriverError::UnknownAuthPlugin {
                     name: String::from_utf8_lossy(name.as_ref()).to_string(),
@@ -1226,6 +1244,14 @@ impl Conn {
     /// Returns duration since last IO.
     fn idling(&self) -> Duration {
         self.inner.last_io.elapsed()
+    }
+
+    /// Shellden patch: turns the server's multi-statement support for
+    /// this connection on or off (`COM_SET_OPTION`). Off, the server
+    /// refuses a second statement in one query whatever the client
+    /// believed the query held.
+    pub async fn set_multi_statements(&mut self, on: bool) -> Result<()> {
+        self.routine(routines::MultiStatementsRoutine(on)).await
     }
 
     /// Executes [`COM_RESET_CONNECTION`][1].

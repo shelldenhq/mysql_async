@@ -490,8 +490,12 @@ pub use self::queryable::transaction::IsolationLevel;
 pub use self::opts::ClientIdentity;
 
 #[doc(inline)]
+/// Shellden patch: the handshake check HeatWave's X.509 v1 certificate needs.
+#[cfg(feature = "rustls-tls")]
+pub use crate::io::tls::rustls_io::cert_key_signature;
+
 pub use self::opts::{
-    ChangeUserOpts, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts,
+    ChangeUserOpts, OciAuth, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts,
     DEFAULT_INACTIVE_CONNECTION_TTL, DEFAULT_POOL_CONSTRAINTS, DEFAULT_STMT_CACHE_SIZE,
     DEFAULT_TTL_CHECK_INTERVAL,
 };

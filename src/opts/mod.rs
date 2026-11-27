@@ -586,6 +586,26 @@ impl fmt::Debug for AfterConnectCallbackWrapper {
 /// Mysql connection options.
 ///
 /// Build one with [`OptsBuilder`].
+/// Shellden patch: answers the `authentication_oci_client` plugin (OCI
+/// IAM, HeatWave's `authentication_oci`): given the server's nonce, the
+/// response packet (`{"fingerprint","signature","token"}` JSON).
+#[derive(Clone)]
+pub struct OciAuth(pub Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>);
+
+impl PartialEq for OciAuth {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OciAuth {}
+
+impl fmt::Debug for OciAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OciAuth(…)")
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) struct MysqlOpts {
     /// User (defaults to `None`).
@@ -693,6 +713,9 @@ pub(crate) struct MysqlOpts {
     /// Sending passwords as cleartext may be a security problem in some configurations. Please
     /// consider using TLS or encrypted tunnels for server connection.
     enable_cleartext_plugin: bool,
+
+    /// Shellden patch: the `authentication_oci_client` answer, if any.
+    oci_auth: Option<OciAuth>,
 
     /// Connection attributes to send in handshake and COM_CHANGE_USER (defaults to `None`).
     ///
@@ -1144,6 +1167,11 @@ impl Opts {
         self.inner.mysql_opts.enable_cleartext_plugin
     }
 
+    /// Shellden patch: the `authentication_oci_client` answer, if any.
+    pub fn oci_auth(&self) -> Option<&OciAuth> {
+        self.inner.mysql_opts.oci_auth.as_ref()
+    }
+
     /// Connection attributes to send to the server, if any.
     pub fn connect_attributes(&self) -> Option<&std::collections::HashMap<String, String>> {
         self.inner.mysql_opts.connect_attributes.as_ref()
@@ -1213,6 +1241,7 @@ impl Default for MysqlOpts {
             client_found_rows: false,
             enable_cleartext_plugin: false,
             connect_attributes: None,
+            oci_auth: None,
         }
     }
 }
@@ -1559,6 +1588,12 @@ impl OptsBuilder {
     /// ```
     pub fn enable_cleartext_plugin(mut self, enable_cleartext_plugin: bool) -> Self {
         self.opts.enable_cleartext_plugin = enable_cleartext_plugin;
+        self
+    }
+
+    /// Shellden patch: answers the `authentication_oci_client` plugin.
+    pub fn oci_auth(mut self, oci_auth: Option<OciAuth>) -> Self {
+        self.opts.oci_auth = oci_auth;
         self
     }
 
