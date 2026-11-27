@@ -221,9 +221,55 @@ pub struct SslOpts {
     skip_domain_validation: bool,
     accept_invalid_certs: bool,
     tls_hostname_override: Option<Cow<'static, str>>,
+    #[cfg(feature = "rustls-tls")]
+    custom_verifier: Option<CustomVerifier>,
+}
+
+/// Shellden patch: a certificate verifier of the caller's that replaces
+/// the built-in one (roots, accept-invalid-certs and domain checks all
+/// set aside): TencentDB's certificates, which name no host (#310).
+#[cfg(feature = "rustls-tls")]
+#[derive(Clone)]
+pub struct CustomVerifier(pub Arc<dyn rustls::client::danger::ServerCertVerifier>);
+
+#[cfg(feature = "rustls-tls")]
+impl PartialEq for CustomVerifier {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(feature = "rustls-tls")]
+impl Eq for CustomVerifier {}
+
+#[cfg(feature = "rustls-tls")]
+impl std::hash::Hash for CustomVerifier {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).cast::<()>().hash(state)
+    }
+}
+
+#[cfg(feature = "rustls-tls")]
+impl fmt::Debug for CustomVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CustomVerifier(…)")
+    }
 }
 
 impl SslOpts {
+    /// Shellden patch: sets the caller's certificate verifier.
+    #[cfg(feature = "rustls-tls")]
+    pub fn with_custom_verifier(mut self, verifier: Option<CustomVerifier>) -> Self {
+        self.custom_verifier = verifier;
+        self
+    }
+
+    /// Shellden patch: the caller's certificate verifier, if any.
+    #[cfg(feature = "rustls-tls")]
+    pub fn custom_verifier(&self) -> Option<&CustomVerifier> {
+        self.custom_verifier.as_ref()
+    }
+
     #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
     pub fn with_client_identity(mut self, identity: Option<ClientIdentity>) -> Self {
         self.client_identity = identity;

@@ -494,6 +494,10 @@ pub use self::opts::ClientIdentity;
 #[cfg(feature = "rustls-tls")]
 pub use crate::io::tls::rustls_io::cert_key_signature;
 
+/// Shellden patch: a verifier of the caller's (`SslOpts::with_custom_verifier`).
+#[cfg(feature = "rustls-tls")]
+pub use self::opts::CustomVerifier;
+
 pub use self::opts::{
     ChangeUserOpts, OciAuth, Opts, OptsBuilder, PoolConstraints, PoolOpts, SslOpts,
     DEFAULT_INACTIVE_CONNECTION_TTL, DEFAULT_POOL_CONSTRAINTS, DEFAULT_STMT_CACHE_SIZE,

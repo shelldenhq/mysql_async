@@ -53,6 +53,12 @@ impl SslOpts {
         };
 
         let mut dangerous = config.dangerous();
+        // Shellden patch: the caller's verifier, when given, is the only
+        // one (the built-in one is never built: its roots may be empty).
+        if let Some(custom) = self.custom_verifier() {
+            dangerous.set_certificate_verifier(custom.0.clone());
+            return Ok(TlsConnector::from(Arc::new(config)));
+        }
         let web_pki_verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
             .build()
             .map_err(TlsError::from)?;
