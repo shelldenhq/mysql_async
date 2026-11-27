@@ -65,6 +65,9 @@ pub mod stmt_cache;
 
 const DEFAULT_WAIT_TIMEOUT: usize = 28800;
 
+/// Client plugin that MySQL HeatWave's `authentication_oci` server plugin switches to.
+const OCI_CLIENT_PLUGIN: &[u8] = b"authentication_oci_client";
+
 type AuthState = (
     AuthContext,
     auth::plugins::AuthProc,
@@ -859,15 +862,7 @@ impl Conn {
         &mut self,
         auth_switch_request: AuthSwitchRequest<'_>,
     ) -> Result<AuthState> {
-        // If MariaDb "zero-config TLS" is in progress, then only supported plugins are allowed
-        #[cfg(feature = "rustls")]
-        if self.zero_config_fallback_pending()
-            && !auth_switch_request.auth_plugin().supports_password_hash()
-        {
-            return Err(
-                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer).into(),
-            );
-        }
+        self.check_zero_config_auth_switch(&auth_switch_request)?;
         let state = self
             .start_auth(
                 &auth_switch_request.auth_plugin(),
@@ -878,6 +873,39 @@ impl Conn {
             self.write_bytes(data).await?;
         }
         Ok(state)
+    }
+
+    fn check_zero_config_auth_switch(
+        &self,
+        auth_switch_request: &AuthSwitchRequest<'_>,
+    ) -> Result<()> {
+        // If MariaDb "zero-config TLS" is in progress, then only supported plugins are allowed
+        #[cfg(feature = "rustls")]
+        if self.zero_config_fallback_pending()
+            && !auth_switch_request.auth_plugin().supports_password_hash()
+        {
+            return Err(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer).into(),
+            );
+        }
+        #[cfg(not(feature = "rustls"))]
+        let _ = auth_switch_request;
+        Ok(())
+    }
+
+    /// Answers an auth switch to `authentication_oci_client` with the caller's callback.
+    /// The server's OK or error packet ends the exchange.
+    async fn perform_oci_auth(&mut self, auth_switch_request: AuthSwitchRequest<'_>) -> Result<()> {
+        self.check_zero_config_auth_switch(&auth_switch_request)?;
+        let callback =
+            self.inner
+                .opts
+                .oci_auth()
+                .ok_or_else(|| DriverError::UnknownAuthPlugin {
+                    name: String::from_utf8_lossy(OCI_CLIENT_PLUGIN).into_owned(),
+                })?;
+        let response = callback(auth_switch_request.plugin_data());
+        self.write_bytes(&response).await
     }
 
     async fn continue_auth(
@@ -904,8 +932,17 @@ impl Conn {
                         self.inner.nonce.clone(),
                     )
                 };
-                (context, procedure, previous_response) =
-                    self.perform_auth_switch(auth_switch).await?;
+                let is_oci = matches!(
+                    auth_switch.auth_plugin(),
+                    AuthPlugin::Other(name) if name.as_ref() == OCI_CLIENT_PLUGIN
+                );
+                if is_oci {
+                    self.perform_oci_auth(auth_switch).await?;
+                    previous_response = Response::Last { packet: None };
+                } else {
+                    (context, procedure, previous_response) =
+                        self.perform_auth_switch(auth_switch).await?;
+                }
                 auth_switched = true;
                 continue;
             }
@@ -1597,6 +1634,141 @@ mod test {
             .continue_auth(false, context, procedure, response)
             .await;
         (result.map(drop), server.await.unwrap())
+    }
+
+    /// Runs a login against a mock server that switches to `authentication_oci_client`
+    /// with `nonce` and then sends `final_packet`. Returns the result and the client's
+    /// answer to the switch, if any.
+    async fn oci_auth_with_server(
+        opts: OptsBuilder,
+        nonce: &'static [u8],
+        final_packet: &'static [u8],
+    ) -> (super::Result<()>, Option<Vec<u8>>) {
+        use mysql_common::{packets::HandshakePacket, proto::MySerialize};
+
+        async fn write(stream: &mut tokio::net::TcpStream, seq: u8, payload: &[u8]) {
+            let len = payload.len() as u32;
+            let header = [len as u8, (len >> 8) as u8, (len >> 16) as u8, seq];
+            stream.write_all(&header).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+        }
+
+        async fn read(stream: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await.ok()?;
+            let len = usize::from(header[0])
+                | (usize::from(header[1]) << 8)
+                | (usize::from(header[2]) << 16);
+            let mut payload = vec![0; len];
+            stream.read_exact(&mut payload).await.ok()?;
+            Some((header[3], payload))
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake = HandshakePacket::new(
+                10,
+                b"8.4.0-cloud\0".as_slice(),
+                1,
+                *b"12345678",
+                Some(b"abcdefghijkl\0".as_slice()),
+                CapabilityFlags::CLIENT_PROTOCOL_41
+                    | CapabilityFlags::CLIENT_SECURE_CONNECTION
+                    | CapabilityFlags::CLIENT_PLUGIN_AUTH,
+                45,
+                StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+                Some(b"mysql_native_password\0".as_slice()),
+            );
+            let mut greeting = Vec::new();
+            handshake.serialize(&mut greeting);
+            write(&mut stream, 0, &greeting).await;
+
+            let (seq, _) = read(&mut stream).await.unwrap();
+            assert_eq!(seq, 1);
+
+            let mut switch = b"\xfeauthentication_oci_client\0".to_vec();
+            switch.extend_from_slice(nonce);
+            write(&mut stream, 2, &switch).await;
+
+            let (seq, answer) = read(&mut stream).await?;
+            assert_eq!(seq, 3);
+            write(&mut stream, 4, final_packet).await;
+            Some(answer)
+        });
+
+        let opts = opts
+            .ip_or_hostname(addr.ip().to_string())
+            .tcp_port(addr.port())
+            .user(Some("test"));
+        let mut conn = Conn::empty(opts.into());
+        conn.inner.stream = Some(
+            super::Stream::connect_tcp(conn.inner.opts.hostport_or_url(), None)
+                .await
+                .unwrap(),
+        );
+        conn.handle_handshake().await.unwrap();
+        let (context, procedure, response) = conn.do_handshake_response().await.unwrap();
+        let result = conn
+            .continue_auth(false, context, procedure, response)
+            .await;
+        drop(conn);
+        (result.map(drop), server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn answers_authentication_oci_client_with_the_callback() {
+        let nonce: &[u8] = b"0123456789abcdefghijk";
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opts = OptsBuilder::default().oci_auth({
+            let seen = seen.clone();
+            move |nonce: &[u8]| {
+                *seen.lock().unwrap() = nonce.to_vec();
+                b"{\"fingerprint\":\"f\",\"signature\":\"s\"}".to_vec()
+            }
+        });
+
+        let (result, answer) =
+            oci_auth_with_server(opts, nonce, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).await;
+
+        result.unwrap();
+        assert_eq!(&*seen.lock().unwrap(), nonce);
+        assert_eq!(
+            answer.as_deref(),
+            Some(&b"{\"fingerprint\":\"f\",\"signature\":\"s\"}"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn authentication_oci_client_without_callback_or_with_server_error() {
+        let ok: &[u8] = &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+        let (result, answer) = oci_auth_with_server(OptsBuilder::default(), b"nonce", ok).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Driver(DriverError::UnknownAuthPlugin { ref name }))
+                    if name == "authentication_oci_client"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(answer, None);
+
+        let opts = OptsBuilder::default().oci_auth(|_: &[u8]| b"{}".to_vec());
+        let (result, _) =
+            oci_auth_with_server(opts, b"nonce", b"\xff\x15\x04#28000Access denied").await;
+        assert!(matches!(
+            result,
+            Err(Error::Server(ServerError { code: 1045, .. }))
+        ));
+
+        // The plugin sends one packet, so a further challenge is refused.
+        let opts = OptsBuilder::default().oci_auth(|_: &[u8]| b"{}".to_vec());
+        let (result, _) = oci_auth_with_server(opts, b"nonce", &[0x01, 0x05]).await;
+        assert!(matches!(
+            result,
+            Err(Error::Driver(DriverError::UnexpectedPacket { .. }))
+        ));
     }
 
     #[tokio::test]

@@ -620,6 +620,27 @@ impl fmt::Debug for AfterConnectCallbackWrapper {
     }
 }
 
+/// Builds the client's answer for the `authentication_oci_client` plugin from the
+/// server's nonce. See [`Opts::oci_auth`].
+pub type OciAuthCallback = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+pub(crate) struct OciAuthCallbackWrapper(OciAuthCallback);
+
+impl Eq for OciAuthCallbackWrapper {}
+
+impl PartialEq for OciAuthCallbackWrapper {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for OciAuthCallbackWrapper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OciAuthCallbackWrapper").finish()
+    }
+}
+
 /// Mysql connection options.
 ///
 /// Build one with [`OptsBuilder`].
@@ -763,6 +784,9 @@ pub(crate) struct MysqlOpts {
     /// When set and if server supports it, the client will advertise `CLIENT_CONNECT_ATTRS`
     /// and send the provided key-value attributes to the server.
     connect_attributes: Option<std::collections::HashMap<String, String>>,
+
+    /// Answers the `authentication_oci_client` plugin (defaults to `None`).
+    oci_auth: Option<OciAuthCallbackWrapper>,
 }
 
 impl fmt::Debug for MysqlOpts {
@@ -792,6 +816,7 @@ impl fmt::Debug for MysqlOpts {
             .field("server_key_path", &self.server_key_path)
             .field("enable_cleartext_plugin", &self.enable_cleartext_plugin)
             .field("connect_attributes", &self.connect_attributes)
+            .field("oci_auth", &self.oci_auth)
             .finish()
     }
 }
@@ -1325,6 +1350,25 @@ impl Opts {
         self.inner.mysql_opts.enable_cleartext_plugin
     }
 
+    /// Callback that answers the `authentication_oci_client` plugin (defaults to `None`).
+    ///
+    /// MySQL HeatWave on OCI uses the server plugin `authentication_oci` for IAM users and
+    /// asks the client to switch to `authentication_oci_client`. The callback gets the nonce
+    /// sent by the server and returns the response packet, which is the JSON document
+    /// `{"fingerprint": ..., "signature": ..., "token": ...}` described in the MySQL docs:
+    /// the nonce signed with the private key of an OCI API key, and a database token when
+    /// one is used. The server's OK or error packet ends the exchange.
+    ///
+    /// Without this callback the connection fails with [`crate::DriverError::UnknownAuthPlugin`]
+    /// when the server asks for this plugin.
+    pub fn oci_auth(&self) -> Option<OciAuthCallback> {
+        self.inner
+            .mysql_opts
+            .oci_auth
+            .as_ref()
+            .map(|cb| cb.0.clone())
+    }
+
     /// Connection attributes to send to the server, if any.
     pub fn connect_attributes(&self) -> Option<&std::collections::HashMap<String, String>> {
         self.inner.mysql_opts.connect_attributes.as_ref()
@@ -1407,6 +1451,7 @@ impl Default for MysqlOpts {
             enable_cleartext_plugin: false,
             connect_attributes: None,
             server_key_path: None,
+            oci_auth: None,
         }
     }
 }
@@ -1814,6 +1859,16 @@ impl OptsBuilder {
     /// ```
     pub fn enable_cleartext_plugin(mut self, enable_cleartext_plugin: bool) -> Self {
         self.opts.enable_cleartext_plugin = enable_cleartext_plugin;
+        self
+    }
+
+    /// Defines a callback that answers the `authentication_oci_client` plugin.
+    /// See [`Opts::oci_auth`].
+    pub fn oci_auth<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    {
+        self.opts.oci_auth = Some(OciAuthCallbackWrapper(Arc::new(callback)));
         self
     }
 
